@@ -1,6 +1,7 @@
 name: Stage NGINX config in NIM
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths: ["nginx/**"]
