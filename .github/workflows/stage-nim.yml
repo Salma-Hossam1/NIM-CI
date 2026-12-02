@@ -1,19 +1,62 @@
 name: Stage NGINX config in NIM
 
 on:
-  workflow_dispatch:
   push:
     branches: [main]
     paths: ["nginx/**"]
+  workflow_dispatch:
 
 jobs:
   stage:
     runs-on: [self-hosted, nim-runner]
+    env:
+      NIM_URL: ${{ secrets.NIM_URL }}
+      NIM_USERNAME: ${{ secrets.NIM_USERNAME }}
+      NIM_PASSWORD: ${{ secrets.NIM_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
-      - name: Stage config
-        env:
-          NIM_URL: ${{ secrets.NIM_URL }}
-          NIM_USERNAME: ${{ secrets.NIM_USERNAME }}
-          NIM_PASSWORD: ${{ secrets.NIM_PASSWORD }}
-        run: bash scripts/stage.sh
+
+      - name: Validate inputs
+        run: |
+          : "${NIM_URL:?NIM_URL is empty - check repo Variables}"
+          : "${NIM_USERNAME:?NIM_USERNAME is empty - check repo Secrets}"
+          : "${NIM_PASSWORD:?NIM_PASSWORD is empty - check repo Secrets}"
+
+      - name: Build payload
+        run: |
+          set -euo pipefail
+
+          BRANCH="${GITHUB_REF_NAME//[^A-Za-z0-9._-]/-}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          CONFIG_NAME="github-${BRANCH}-${SHORT_SHA}"
+          echo "CONFIG_NAME=$CONFIG_NAME" >> "$GITHUB_ENV"
+
+          FILES=$(cd nginx && find . -type f | while read -r f; do
+            jq -n --arg name "/etc/nginx/${f#./}" \
+                  --arg c "$(base64 -w0 "$f")" \
+                  '{name:$name, contents:$c}'
+          done | jq -s .)
+
+          jq -n \
+            --arg name "$CONFIG_NAME" \
+            --arg sha  "$GITHUB_SHA" \
+            --argjson files "$FILES" '{
+              configName: $name,
+              configFiles: { rootDir: "/etc/nginx", files: $files },
+              auxFiles:    { rootDir: "/etc/nginx/aux", files: [] },
+              externalIdType: "git",
+              externalId: $sha
+            }' > payload.json
+
+      - name: Stage config in NIM (no publish)
+        run: |
+          HTTP_CODE=$(curl -sk -o response.json -w '%{http_code}' \
+            -u "$NIM_USERNAME:$NIM_PASSWORD" \
+            -X POST "$NIM_URL/api/platform/v1/configs" \
+            -H "Content-Type: application/json" \
+            --data @payload.json)
+
+          echo "Config name: $CONFIG_NAME"
+          echo "HTTP $HTTP_CODE"
+          cat response.json
+          [ "$HTTP_CODE" -lt 300 ]
